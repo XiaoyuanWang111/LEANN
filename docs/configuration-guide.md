@@ -497,10 +497,10 @@ promising ones.
 - 32 bytes is 1% of a 768-dimensional float32 embedding
 - An `l2` index is refused with `pq_bytes supports the mips and cosine metrics, not l2`: the codes
   rank neighbors by inner product, which can order them differently from the L2 distance
+- The codes need at least 256 passages: a build with fewer stores none and logs a warning, and
+  `--prune-ratio` is refused until a build or an update builds the graph with enough
 - Updates keep the codes with the graph: a removed passage keeps its code, an added one is scored
-  exactly, and an update that rebuilds the graph writes new codes. The codes need at least 256
-  passages: an update that rebuilds the graph with fewer stores none, and `--prune-ratio` is refused
-  until one rebuilds it with enough
+  exactly, and an update that rebuilds the graph writes new codes
 - Passages added by LEANN 0.3.9 or earlier get no codes; `--prune-ratio` then needs a rebuild
 
 **`--prune-ratio`** (query time; needs an index built with `--pq-bytes`)

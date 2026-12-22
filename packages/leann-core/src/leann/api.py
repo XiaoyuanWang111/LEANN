@@ -664,7 +664,7 @@ class LeannBuilder:
                     stacklevel=2,
                 )
                 backend_kwargs["is_compact"] = False
-        elif backend_kwargs.get("pq_bytes"):
+        elif backend_kwargs.get("pq_bytes") is not None:
             raise ValueError(f"pq_bytes applies to the hnsw backend only, not {backend_name}.")
 
         backend_factory: Optional[LeannBackendFactoryInterface] = BACKEND_REGISTRY.get(backend_name)
@@ -911,7 +911,8 @@ class LeannBuilder:
             if self.backend_kwargs.get("pq_bytes"):
                 from leann_backend_hnsw.pq_codes import pq_record
 
-                meta_data["pq_codes"] = pq_record(index_dir, Path(index_path).stem)
+                if pq_codes := pq_record(index_dir, Path(index_path).stem):
+                    meta_data["pq_codes"] = pq_codes
 
         if self.prebuild_bm25:
             self._build_bm25_fts5(index_dir, index_name)
@@ -1068,7 +1069,8 @@ class LeannBuilder:
             if self.backend_kwargs.get("pq_bytes"):
                 from leann_backend_hnsw.pq_codes import pq_record
 
-                meta_data["pq_codes"] = pq_record(index_dir, Path(index_path).stem)
+                if pq_codes := pq_record(index_dir, Path(index_path).stem):
+                    meta_data["pq_codes"] = pq_codes
 
         with open(leann_meta_path, "w", encoding="utf-8") as f:
             json.dump(meta_data, f, indent=2)
@@ -1284,10 +1286,12 @@ class LeannBuilder:
         if backend_name == "hnsw":
             stored_pq_bytes = meta_backend_kwargs.get("pq_bytes")
             requested_pq_bytes = self.backend_kwargs.get("pq_bytes")
-            if requested_pq_bytes and requested_pq_bytes != stored_pq_bytes:
-                stored = f"{stored_pq_bytes}-byte PQ codes" if stored_pq_bytes else "no PQ codes"
+            if requested_pq_bytes is not None and requested_pq_bytes != stored_pq_bytes:
+                stored = (
+                    f"with pq_bytes={stored_pq_bytes}" if stored_pq_bytes else "without pq_bytes"
+                )
                 raise ValueError(
-                    f"This index has {stored}, so it cannot be updated with "
+                    f"This index was built {stored}, so it cannot be updated with "
                     f"pq_bytes={requested_pq_bytes}. Update it without pq_bytes, or rebuild it "
                     f"with --pq-bytes {requested_pq_bytes} (`leann build <name> --docs <folders> "
                     f"--pq-bytes {requested_pq_bytes} --force`)."
@@ -1522,12 +1526,12 @@ class LeannBuilder:
     def _swap_in_hnsw_graph(self, path: Path, staging_dir: Path, meta: dict[str, Any]) -> None:
         """Swap in a staged graph with metadata that records its PQ codes and no side state."""
         from leann_backend_hnsw.hnsw_backend import swap_in_graph
-        from leann_backend_hnsw.pq_codes import pq_paths, pq_record
+        from leann_backend_hnsw.pq_codes import pq_record
 
         meta.pop("side_state", None)
         meta.pop("pq_codes", None)
-        if pq_paths(staging_dir, path.stem)[0].exists():
-            meta["pq_codes"] = pq_record(staging_dir, path.stem)
+        if pq_codes := pq_record(staging_dir, path.stem):
+            meta["pq_codes"] = pq_codes
         swap_in_graph(path, staging_dir, lambda: self._write_meta(path, meta))
 
     def _update_hnsw_index(

@@ -86,13 +86,20 @@ def _encode_norm(codes, norms2, max_norm2, pivots) -> None:
     codes[:, -1] = np.where(nearer_lower, upper - 1, upper)
 
 
+def check_pq_bytes(pq_bytes: int, dim: int) -> None:
+    """Refuse a code size that ``dim``-dimensional embeddings cannot have, however many."""
+    if not 2 <= pq_bytes <= dim + 1:
+        raise ValueError(
+            f"pq_bytes must be between 2 and {dim + 1} for {dim}-dimensional embeddings."
+        )
+
+
 def write_pq_files(data: np.ndarray, index_dir: Path, index_prefix: str, pq_bytes: int) -> None:
     """Train the codebook on a sample of ``data`` and write the PQ files for all its rows."""
     n, d = data.shape
     if n < PQ_CENTROIDS:
         raise ValueError(f"PQ codes need at least {PQ_CENTROIDS} passages, got {n}.")
-    if not 2 <= pq_bytes <= d + 1:
-        raise ValueError(f"pq_bytes must be between 2 and {d + 1} for {d}-dimensional embeddings.")
+    check_pq_bytes(pq_bytes, d)
 
     rng = np.random.default_rng(_SEED)
     train = data[np.sort(rng.choice(n, min(n, _SAMPLE_ROWS), replace=False))]
@@ -148,9 +155,12 @@ def _codebook_sha256(index_dir: Path, index_prefix: str) -> str:
     return hashlib.sha256(pivots_path.read_bytes() + norm_path.read_bytes()).hexdigest()
 
 
-def pq_record(index_dir: Path, index_prefix: str) -> dict:
-    """What the index metadata records about the PQ files, for ``check_pq_codes``."""
+def pq_record(index_dir: Path, index_prefix: str) -> Optional[dict]:
+    """What the index metadata records about the PQ files, for ``check_pq_codes``, or None when
+    the build stored none."""
     _, codes_path, _ = pq_paths(index_dir, index_prefix)
+    if not codes_path.exists():
+        return None
     count, pq_bytes, _ = _codes_header(codes_path)
     return {
         "format": PQ_FORMAT,
@@ -171,7 +181,7 @@ def check_pq_codes(
     """
     if ntotal < PQ_CENTROIDS:
         return (
-            f"this index has none: its graph was last rebuilt with {ntotal} passages, and the "
+            f"this index has none: its graph was built with {ntotal} passages, and the "
             f"codes need at least {PQ_CENTROIDS}"
         )
     if not record:

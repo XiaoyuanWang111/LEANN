@@ -19,7 +19,7 @@ from leann.registry import register_backend
 from leann.searcher_base import BaseSearcher
 
 from .convert_to_csr import convert_hnsw_graph_to_csr, prune_hnsw_embeddings_inplace
-from .pq_codes import PQ_CENTROIDS, check_pq_codes, pq_paths, write_pq_files
+from .pq_codes import PQ_CENTROIDS, check_pq_bytes, check_pq_codes, pq_paths, write_pq_files
 
 logger = logging.getLogger(__name__)
 
@@ -27,10 +27,10 @@ PRUNE_REMEDY = (
     "Rebuild the index with --pq-bytes N (`leann build <name> --docs <folders> --pq-bytes N "
     "--force`, or pq_bytes=N in LeannBuilder), or set prune_ratio=0."
 )
-# For an index with pq_bytes that updates left with too few passages for any codes.
+# For an index with pq_bytes and too few passages for any codes.
 TOO_FEW_PASSAGES_REMEDY = (
     "Set prune_ratio=0, or add passages: the next update that rebuilds the graph with at least "
-    f"{PQ_CENTROIDS} of them stores codes again."
+    f"{PQ_CENTROIDS} of them stores codes."
 )
 
 
@@ -191,17 +191,6 @@ def stage_graph(
     """Build a graph and label map for ``ids``, and the PQ codes of an index that has
     ``pq_bytes``, in a directory beside the index."""
     path = Path(index_path)
-    if build_kwargs.get("pq_bytes") and len(ids) < PQ_CENTROIDS:
-        # A build is refused here, but an update must be able to shrink any index. The metadata
-        # keeps pq_bytes, so a rebuild with enough passages writes codes again.
-        logger.warning(
-            "%s is rebuilt without PQ codes: it has %d passages left, and the codes need at least "
-            "%d. Searches with prune_ratio > 0 are refused until a rebuild with that many.",
-            path,
-            len(ids),
-            PQ_CENTROIDS,
-        )
-        build_kwargs["pq_bytes"] = None
     staging_dir = path.with_name(f"{path.name}.rebuild")
     if staging_dir.exists():  # left by an update that stopped
         shutil.rmtree(staging_dir)
@@ -320,9 +309,23 @@ class HNSWBuilder(LeannBackendBuilderInterface):
         if self.distance_metric.lower() == "cosine":
             data = normalize_l2(data)
 
-        if self.pq_bytes:
+        if self.pq_bytes is not None:
             # Before the graph, the slow step, so that a pq_bytes the data cannot take fails first.
-            write_pq_files(data, index_dir, index_prefix, int(self.pq_bytes))
+            check_pq_bytes(int(self.pq_bytes), data.shape[1])
+            if len(data) >= PQ_CENTROIDS:
+                write_pq_files(data, index_dir, index_prefix, int(self.pq_bytes))
+            else:
+                # Not an error: updates can shrink any index, and `leann rebuild` must still build
+                # it. The metadata keeps pq_bytes, so a rebuild with enough passages stores codes.
+                for pq_file in pq_paths(index_dir, index_prefix):
+                    pq_file.unlink(missing_ok=True)
+                logger.warning(
+                    "The graph is built without PQ codes: it has %d passages, and the codes need "
+                    "at least %d. Searches with prune_ratio > 0 are refused until a rebuild with "
+                    "that many.",
+                    len(data),
+                    PQ_CENTROIDS,
+                )
 
         omp_threads = faiss.omp_get_max_threads()
         if self.num_threads:
@@ -439,7 +442,7 @@ class HNSWSearcher(BaseSearcher):
                 self.pq_codes_problem = (
                     f"prune_ratio requires PQ codes that match the index, and {problem}"
                 )
-                # The update that left too few passages for codes has warned about it.
+                # The build or update that had too few passages for codes has warned about it.
                 logger.log(
                     logging.INFO if ntotal < PQ_CENTROIDS else logging.WARNING,
                     "%s: %s; plain search works, and prune_ratio > 0 is refused. %s",

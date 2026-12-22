@@ -1214,6 +1214,56 @@ def test_the_command_a_refusal_names_opens_the_index_again(
     _assert_files_are_searched_exactly(index, docs)
 
 
+def test_the_command_a_refusal_names_works_with_too_few_passages_for_pq_codes(
+    tmp_path, embedded, monkeypatch, caplog
+):
+    """An update leaves an index that has PQ codes fewer passages than the codes need, and stops
+    in the graph swap."""
+    import asyncio
+    from types import SimpleNamespace
+
+    files = _corpus(257, seed=36, prefix="f")
+    options = ("--pq-bytes", "5", "--rebuild-share", "0", "--num-threads", "1")
+    cli, build, docs = _cli_index(tmp_path, monkeypatch, files, *options)
+    index = Path(cli.get_index_path("docs"))
+
+    def pq_state() -> tuple[int, int, int]:
+        """The recorded size, the recorded number of codes (0 without a record), and the files."""
+        meta = json.loads(Path(f"{index}.meta.json").read_text(encoding="utf-8"))
+        codes = meta.get("pq_codes", {"count": 0})["count"]
+        return meta["backend_kwargs"]["pq_bytes"], codes, len(list(index.parent.glob("*_pq_*")))
+
+    assert pq_state() == (5, 257, 3)
+    for name in ("f1", "f2", "f3"):
+        (docs / f"{name}.txt").unlink()
+    with monkeypatch.context() as patch:
+        pq_paths = hnsw_backend.pq_paths
+
+        def stop_in_the_swap(*args):
+            if _marker(index).exists():
+                raise OSError("stopped after the graph moved, before the PQ files")
+            return pq_paths(*args)
+
+        patch.setattr(hnsw_backend, "pq_paths", stop_in_the_swap)
+        with pytest.raises(OSError, match="before the PQ files"):
+            asyncio.run(cli.build_index(cli.create_parser().parse_args(build)))
+    with pytest.raises(RuntimeError, match="Finish it with `leann rebuild docs --force`"):
+        LeannSearcher(str(index), enable_warmup=False, use_daemon=False)
+
+    caplog.clear()
+    asyncio.run(cli.rebuild_index(SimpleNamespace(index_name="docs", force=True)))
+    assert "The graph is built without PQ codes: it has 254 passages" in caplog.text
+    assert not _marker(index).exists()
+    assert pq_state() == (5, 0, 0)
+    _assert_files_are_searched_exactly(index, docs)
+
+    for name in ("f1", "f2"):
+        (docs / f"{name}.txt").write_text(files[name], encoding="utf-8")
+    asyncio.run(cli.rebuild_index(SimpleNamespace(index_name="docs", force=True)))
+    assert pq_state() == (5, 256, 3)
+    _assert_files_are_searched_exactly(index, docs)
+
+
 def test_remove_deletes_what_updates_leave_beside_an_app_index(tmp_path, embedded):
     from leann.cli import LeannCLI
 

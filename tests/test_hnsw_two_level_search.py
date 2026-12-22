@@ -142,7 +142,7 @@ REBUILD = (
 )
 ADD_PASSAGES = (
     "Set prune_ratio=0, or add passages: the next update that rebuilds the graph with at least "
-    "256 of them stores codes again."
+    "256 of them stores codes."
 )
 
 
@@ -185,26 +185,83 @@ def test_pq_bytes_is_refused_where_it_cannot_help(build_kwargs, message):
         HNSWBuilder(pq_bytes=4, **build_kwargs)
 
 
-def test_pq_bytes_is_refused_by_other_backends():
+@pytest.mark.parametrize("pq_bytes", [8, 0])
+def test_pq_bytes_is_refused_by_other_backends(pq_bytes):
     from leann.api import LeannBuilder
 
     with pytest.raises(ValueError, match="hnsw backend only"):
-        LeannBuilder(backend_name="ivf", embedding_model="vector-text", pq_bytes=8)
+        LeannBuilder(backend_name="ivf", embedding_model="vector-text", pq_bytes=pq_bytes)
 
 
+@pytest.mark.parametrize("passages", [300, 200])  # enough for codes, and too few
 @pytest.mark.parametrize(
-    ("passages", "pq_bytes", "message"),
+    "pq_bytes",
     [
-        (300, 1, "between 2 and 5"),  # no chunk left for the passage beside the norm's
-        (300, DIM + 2, "between 2 and 5"),  # more chunks than the passage has dimensions
-        (200, DIM + 1, "at least 256 passages"),  # fewer passages than centroids
+        -1,
+        0,
+        1,  # no chunk left for the passage beside the norm's
+        DIM + 2,  # more chunks than the passage has dimensions
     ],
 )
-def test_pq_bytes_is_refused_for_too_few_dimensions_or_passages(
-    tmp_path, passages, pq_bytes, message
-):
-    with pytest.raises(ValueError, match=message):
+def test_a_pq_size_that_no_passage_can_have_is_refused(tmp_path, passages, pq_bytes):
+    with pytest.raises(ValueError, match="pq_bytes must be between 2 and 5 for 4-dimensional"):
         _build(tmp_path / "pq.leann", _corpus(passages, seed=5), pq_bytes=pq_bytes)
+
+
+def test_write_pq_files_refuses_fewer_passages_than_centroids(tmp_path):
+    from leann_backend_hnsw.pq_codes import write_pq_files
+
+    with pytest.raises(ValueError, match="PQ codes need at least 256 passages, got 255"):
+        write_pq_files(_vectors(_corpus(255, seed=5)), tmp_path, "pq", DIM + 1)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("entry", ["build_index", "build_index_from_arrays"])
+def test_a_build_with_fewer_than_256_passages_stores_no_codes(
+    tmp_path, embed_log, monkeypatch, caplog, entry
+):
+    import leann.api as api
+    from leann.api import LeannBuilder, LeannSearcher
+
+    if entry == "build_index":
+        monkeypatch.setattr(api, "compute_embeddings", lambda texts, *a, **k: _vectors(texts))
+        monkeypatch.setattr(
+            LeannBuilder,
+            "build_index_from_arrays",
+            lambda self, path, ids, vectors: self.build_index(path),
+        )
+
+    warning = (
+        "The graph is built without PQ codes: it has 255 passages, and the codes need at least 256."
+    )
+    texts = _corpus(256, seed=18)
+
+    def build_too_few() -> None:
+        caplog.clear()
+        index = _build(tmp_path / "pq.leann", texts[:255], pq_bytes=DIM + 1)
+        assert warning in caplog.text
+        assert _pq_state(index) == ({}, None)
+        with LeannSearcher(index, enable_warmup=False, use_daemon=False) as searcher:
+            assert _search(searcher, embed_log)[0] == _exact_top(texts[:255], 5)
+            _assert_prune_ratio_refused(
+                searcher,
+                "prune_ratio requires PQ codes that match the index, and this index has none: its "
+                "graph was built with 255 passages, and the codes need at least 256.",
+                ADD_PASSAGES,
+            )
+
+    build_too_few()
+
+    caplog.clear()
+    index = _build(tmp_path / "pq.leann", texts, pq_bytes=DIM + 1)
+    assert "without PQ codes" not in caplog.text
+    files, record = _pq_state(index)
+    assert len(files) == 3 and record and record["count"] == 256
+    with LeannSearcher(index, enable_warmup=False, use_daemon=False) as searcher:
+        assert _search(searcher, embed_log, prune_ratio=0.5)[0] == _exact_top(texts, 5)
+
+    # Over an index with codes: they belong to the graph that this build replaces.
+    build_too_few()
 
 
 def test_a_code_file_cut_short_is_refused(tmp_path, embed_log):
@@ -370,17 +427,23 @@ def test_a_stopped_rebuild_never_pairs_codes_with_another_codebook(
 
 
 @pytest.mark.parametrize(
-    ("stored", "message"),
-    [(DIM + 1, "has 5-byte PQ codes"), (None, "has no PQ codes")],
+    ("stored", "requested", "message"),
+    [
+        (DIM + 1, 3, "was built with pq_bytes=5"),
+        (DIM + 1, 0, "was built with pq_bytes=5"),
+        (None, 3, "was built without pq_bytes"),
+    ],
 )
-def test_update_with_another_pq_size_is_refused(tmp_path, embed_log, monkeypatch, stored, message):
+def test_update_with_another_pq_size_is_refused(
+    tmp_path, embed_log, monkeypatch, stored, requested, message
+):
     texts = _corpus(300, seed=10)
     build_kwargs = {"pq_bytes": stored} if stored else {}
     index = _build(tmp_path / "pq.leann", texts, is_compact=False, **build_kwargs)
     before = {f.name: f.read_bytes() for f in tmp_path.iterdir()}
 
-    with pytest.raises(ValueError, match=f"{message}.*rebuild it with --pq-bytes 3"):
-        _update(monkeypatch, index, ["0.1,0.2,0.3,0.4"], pq_bytes=3)
+    with pytest.raises(ValueError, match=f"{message}.*rebuild it with --pq-bytes {requested}"):
+        _update(monkeypatch, index, ["0.1,0.2,0.3,0.4"], pq_bytes=requested)
     assert {f.name: f.read_bytes() for f in tmp_path.iterdir()} == before
 
 
@@ -425,13 +488,14 @@ def test_pruned_search_never_returns_a_removed_passage(
     assert all(len(ids) == 5 and not removed & set(ids) for ids in results().values())
 
 
-def _pq_state(index: str) -> tuple[dict[str, bytes], object]:
+def _pq_state(index: str) -> tuple[dict[str, bytes], dict | None]:
     """The PQ files beside an index, and what its metadata records of them."""
     from leann_backend_hnsw.pq_codes import pq_paths
 
     paths = [path for path in pq_paths(Path(index).parent, "pq") if path.exists()]
     meta = json.loads(Path(f"{index}.meta.json").read_text())
     assert meta["backend_kwargs"]["pq_bytes"] == DIM + 1
+    assert "pq_codes" not in meta or meta["pq_codes"]
     return {path.name: path.read_bytes() for path in paths}, meta.get("pq_codes")
 
 
@@ -521,9 +585,9 @@ def test_an_index_loses_its_codes_below_256_passages_and_gets_them_back(
         _update(monkeypatch, index, list(added), remove=list(remove), **options)
 
     update(remove=[str(i) for i in range(10)])
-    assert "rebuilt without PQ codes: it has 250 passages left" in caplog.text
+    assert "The graph is built without PQ codes: it has 250 passages" in caplog.text
     assert _pq_state(index) == ({}, None)
-    none_stored = "its graph was last rebuilt with 250 passages, and the codes need at least 256."
+    none_stored = "its graph was built with 250 passages, and the codes need at least 256."
     with LeannSearcher(index, enable_warmup=False, use_daemon=False) as searcher:
         assert _search(searcher, embed_log)[0] == _live_top(live)
         _assert_prune_ratio_refused(searcher, none_stored, ADD_PASSAGES)
