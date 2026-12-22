@@ -1006,6 +1006,11 @@ def test_the_cli_replays_the_share_that_the_index_records(tmp_path, embedded, mo
     assert edit_then("f6", leann_rebuild(force=True)) == (0, 0)
     assert _recorded_share(index) == 2
     assert edit_then("f7", cli._watch_trigger_build("docs")) == (1, 1)
+    # An update from Python records its share in the metadata only.
+    asyncio.run(leann_build("--force", "--rebuild-share", "2"))
+    _edit_meta(index, lambda meta: meta["backend_kwargs"].update(rebuild_share=3))
+    asyncio.run(leann_rebuild(force=True))
+    assert _recorded_share(index) == 3
 
 
 @pytest.mark.parametrize("change", ["modified", "removed"])
@@ -1040,6 +1045,48 @@ def test_a_forced_rebuild_keeps_the_graph_format_that_updates_kept(
     assert not compact_after(*build, "--compact", edit="f2")
     assert _side_counts(index)[0] == 1
     assert compact_after()
+
+
+@pytest.mark.parametrize(
+    ("options", "form"),
+    [
+        ("--compact", (True, True)),
+        ("--no-compact", (False, True)),
+        ("--no-recompute", (False, False)),
+    ],
+)
+def test_a_forced_rebuild_keeps_the_form_of_the_index_unless_an_update_says_no_recompute(
+    tmp_path, embedded, monkeypatch, options, form
+):
+    import asyncio
+    from types import SimpleNamespace
+
+    files = _corpus(12, seed=37, prefix="f")
+    cli, build, docs = _cli_index(tmp_path, monkeypatch, files, options)
+    index = Path(cli.get_index_path("docs"))
+
+    def form_after_update(name: str, *flags: str) -> tuple[bool, bool]:
+        (docs / f"{name}.txt").write_text(_text([0.7, -0.7, 0.1, 0.2]), encoding="utf-8")
+        asyncio.run(cli.build_index(cli.create_parser().parse_args([*build, *flags])))
+        assert _side_counts(index) == (1, 1)
+        return index_form()
+
+    def form_after_rebuild() -> tuple[bool, bool]:
+        asyncio.run(cli.rebuild_index(SimpleNamespace(index_name="docs", force=True)))
+        assert _side_counts(index) == (0, 0)
+        return index_form()
+
+    def index_form() -> tuple[bool, bool]:
+        """Whether the graph is compact, and whether the embeddings are left out of it."""
+        meta = json.loads(Path(f"{index}.meta.json").read_text(encoding="utf-8"))
+        return meta["is_compact"], meta["is_pruned"]
+
+    assert form_after_update("f1") == form
+    assert form_after_rebuild() == form
+    # An update changes neither, but the next rebuild follows its --no-recompute, which needs a
+    # graph that is not compact.
+    assert form_after_update("f2", "--no-recompute") == form
+    assert form_after_rebuild() == (False, False)
 
 
 def test_the_build_command_describes_and_forwards_the_share(capsys):
