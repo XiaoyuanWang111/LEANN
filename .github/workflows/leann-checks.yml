@@ -1,0 +1,87 @@
+# Fork only: test suites, defects and measurements for branches in preparation, with the released wheels' native code.
+name: LEANN checks
+on:
+  push:
+    branches: [ci-leann-checks]
+permissions:
+  contents: read
+env:
+  UV_HTTP_RETRIES: "8"
+  UV_NO_PROGRESS: "1"
+  MAIN: 2ef709c401c4b4db852bc15fe22cd6ffde6d99cc
+  FILTER: cfad7951eedac5546dd83970a4d00eaeba354175
+jobs:
+  suite:
+    name: suite ${{ matrix.tree.name }} ${{ matrix.shard }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+        tree:
+          - {name: main, commit: 2ef709c401c4b4db852bc15fe22cd6ffde6d99cc}
+          - {name: stack528, commit: c7ab46f18dc9e56fed3276accbe6b61e94ea68d2}
+          - {name: stack584, commit: 221d13116bb004f1910c1fd68de34540a987207a}
+          - {name: filter, commit: cfad7951eedac5546dd83970a4d00eaeba354175}
+          - {name: stackfilter, commit: 5c47cb10a5c9a2afac6834bab927493d0eeb020d}
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - uses: astral-sh/setup-uv@v6
+      - run: bash ci/setup.sh ${{ matrix.tree.name }} ${{ matrix.tree.commit }}
+      - run: bash ci/suite.sh ${{ matrix.tree.name }} ${{ matrix.shard }} 3
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: 'suite-${{ matrix.tree.name }}-${{ matrix.shard }}', path: out}
+  mutants:
+    name: defects ${{ matrix.shard }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: {shard: [1, 2, 3]}
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - uses: astral-sh/setup-uv@v6
+      - run: bash ci/setup.sh filter $FILTER
+      - run: |
+          set -o pipefail
+          envs/filter/bin/python ci/mutate.py filter ${{ matrix.shard }} 3 | tee mutants.txt
+          { echo '```'; cat mutants.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+  measure:
+    name: measure ${{ matrix.run.name }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        run:
+          - {name: walk-10k, trees: main, args: ci/walk.py 10000}
+          - {name: walk-20k, trees: main, args: ci/walk.py 20000}
+          - {name: recall, trees: main filter, args: ci/filter_recall.py 2000 20000}
+          - {name: shares-k5, trees: main filter, args: ci/filter_shares.py 20000 5}
+          - {name: shares-k20, trees: main filter, args: ci/filter_shares.py 20000 20}
+          - {name: cost, trees: main filter, args: ci/filter_cost.py 2000 20000}
+          - {name: latency-hnsw, trees: main filter, args: ci/stored_latency.py hnsw 100000}
+          - {name: latency-ivf, trees: main filter, args: ci/stored_latency.py ivf 100000}
+          - {name: model-hnsw, trees: main filter, args: ci/real_model.py trees/main hnsw}
+          - {name: model-ivf, trees: main filter, args: ci/real_model.py trees/main ivf}
+          - {name: model-diskann, trees: main filter, args: ci/real_model.py trees/main diskann}
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - uses: astral-sh/setup-uv@v6
+      - run: |
+          for t in ${{ matrix.run.trees }}; do
+            if [ $t = main ]; then bash ci/setup.sh main $MAIN; else bash ci/setup.sh filter $FILTER; fi
+          done
+      - run: |
+          set -o pipefail; bad=0
+          for t in ${{ matrix.run.trees }}; do
+            echo "=== $t"
+            LEANN_LOG_LEVEL=ERROR timeout 1500 envs/$t/bin/python ${{ matrix.run.args }} 2>&1 | grep -v '^\[\|^M: \|^INFO' | tee out_$t.txt || bad=1
+            { echo "### $t"; echo '```'; tail -n 60 out_$t.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit $bad
