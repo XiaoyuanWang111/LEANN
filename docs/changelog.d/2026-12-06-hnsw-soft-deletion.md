@@ -23,6 +23,12 @@
   index (default 0.05, the paper's example). The metadata records it, and later updates, `leann
   rebuild` and `leann watch` use it; a value given with a later update replaces it.
   `LEANN_HNSW_REBUILD_SHARE` changes the default for indexes that record none.
+- An index built with `--pq-bytes N` keeps its PQ codes as long as its graph, so `prune_ratio` works
+  after updates: a removed passage's node keeps its code, and an added passage needs none, since
+  it is scored exactly. An update that rebuilds the graph replaces the codes with it. The codes need
+  at least 256 passages: a rebuild that is left with fewer stores none and logs a warning, a
+  non-zero `prune_ratio` is then refused, and the next rebuild with enough passages stores codes
+  again.
 - The metadata records the side file (`side_state`: counts, the graph's size, its SHA-256) and is
   the update's commit; every file an update writes is replaced whole (written beside, synced,
   renamed), so an update that stops leaves the old index or the new one. A side file that the

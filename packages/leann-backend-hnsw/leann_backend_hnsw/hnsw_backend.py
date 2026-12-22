@@ -19,13 +19,18 @@ from leann.registry import register_backend
 from leann.searcher_base import BaseSearcher
 
 from .convert_to_csr import convert_hnsw_graph_to_csr, prune_hnsw_embeddings_inplace
-from .pq_codes import check_pq_codes, pq_paths, write_pq_files
+from .pq_codes import PQ_CENTROIDS, check_pq_codes, pq_paths, write_pq_files
 
 logger = logging.getLogger(__name__)
 
 PRUNE_REMEDY = (
     "Rebuild the index with --pq-bytes N (`leann build <name> --docs <folders> --pq-bytes N "
     "--force`, or pq_bytes=N in LeannBuilder), or set prune_ratio=0."
+)
+# For an index with pq_bytes that updates left with too few passages for any codes.
+TOO_FEW_PASSAGES_REMEDY = (
+    "Set prune_ratio=0, or add passages: the next update that rebuilds the graph with at least "
+    f"{PQ_CENTROIDS} of them stores codes again."
 )
 
 
@@ -183,8 +188,20 @@ def publish_side_state(index_path: str | Path) -> None:
 def stage_graph(
     index_path: str | Path, vectors: np.ndarray, ids: list[str], **build_kwargs
 ) -> Path:
-    """Build a graph and label map for ``ids`` in a directory beside the index."""
+    """Build a graph and label map for ``ids``, and the PQ codes of an index that has
+    ``pq_bytes``, in a directory beside the index."""
     path = Path(index_path)
+    if build_kwargs.get("pq_bytes") and len(ids) < PQ_CENTROIDS:
+        # A build is refused here, but an update must be able to shrink any index. The metadata
+        # keeps pq_bytes, so a rebuild with enough passages writes codes again.
+        logger.warning(
+            "%s is rebuilt without PQ codes: it has %d passages left, and the codes need at least "
+            "%d. Searches with prune_ratio > 0 are refused until a rebuild with that many.",
+            path,
+            len(ids),
+            PQ_CENTROIDS,
+        )
+        build_kwargs["pq_bytes"] = None
     staging_dir = path.with_name(f"{path.name}.rebuild")
     if staging_dir.exists():  # left by an update that stopped
         shutil.rmtree(staging_dir)
@@ -192,6 +209,7 @@ def stage_graph(
         HNSWBuilder(**build_kwargs).build(vectors, ids, str(staging_dir / path.name))
         for name in (f"{path.stem}.index", f"{path.stem}.ids.txt"):
             # Opened for writing: on Windows os.fsync needs a handle with write access.
+            # write_pq_files() has synced the PQ files.
             with open(staging_dir / name, "r+b") as f:
                 os.fsync(f.fileno())
     except BaseException:
@@ -203,8 +221,8 @@ def stage_graph(
 def swap_in_graph(
     index_path: str | Path, staging_dir: Path, write_meta: Callable[[], None]
 ) -> None:
-    """Replace the index's graph and label map with staged ones, drop its side state, and
-    write the metadata (``write_meta``) that records none.
+    """Replace the index's graph, label map and PQ codes with staged ones, drop its side state,
+    and write the metadata (``write_meta``) that records none.
 
     Readers refuse the index while the marker exists, so a crash in between leaves an index
     that the next ``update_index()`` rebuilds from its passages.
@@ -214,6 +232,13 @@ def swap_in_graph(
     marker.touch()
     for name in (f"{path.stem}.index", f"{path.stem}.ids.txt"):
         os.replace(staging_dir / name, path.with_name(name))
+    # Under the marker too: the searcher cannot tell the codes of one graph from those of another
+    # of the same size.
+    for staged, current in zip(pq_paths(staging_dir, path.stem), pq_paths(path.parent, path.stem)):
+        if staged.exists():
+            os.replace(staged, current)
+        else:
+            current.unlink(missing_ok=True)
     side_state_path(path).unlink(missing_ok=True)
     staged_side_state_path(path).unlink(missing_ok=True)
     write_meta()
@@ -396,11 +421,13 @@ class HNSWSearcher(BaseSearcher):
             "prune_ratio requires an index built with --pq-bytes N, and this index was built "
             "without PQ codes"
         )
+        self.pq_codes_remedy = PRUNE_REMEDY
         if backend_meta_kwargs.get("pq_bytes"):
             stem = self.index_path.stem
-            problem = check_pq_codes(
-                self.index_dir, stem, self.meta.get("pq_codes"), self._index.ntotal
-            )
+            ntotal = self._index.ntotal
+            if ntotal - self._side.dead_labels.size + self._side.buffer_ids.size < PQ_CENTROIDS:
+                self.pq_codes_remedy = TOO_FEW_PASSAGES_REMEDY
+            problem = check_pq_codes(self.index_dir, stem, self.meta.get("pq_codes"), ntotal)
             if problem is None:
                 pivots_file, codes_file, _ = pq_paths(self.index_dir, stem)
                 if not self._index.hnsw.load_pq_pruning_data(str(pivots_file), str(codes_file)):
@@ -412,11 +439,13 @@ class HNSWSearcher(BaseSearcher):
                 self.pq_codes_problem = (
                     f"prune_ratio requires PQ codes that match the index, and {problem}"
                 )
-                logger.warning(
-                    "%s: %s; plain search works, and prune_ratio > 0 is refused until the index "
-                    "is rebuilt with --pq-bytes N.",
+                # The update that left too few passages for codes has warned about it.
+                logger.log(
+                    logging.INFO if ntotal < PQ_CENTROIDS else logging.WARNING,
+                    "%s: %s; plain search works, and prune_ratio > 0 is refused. %s",
                     index_file,
                     problem,
+                    self.pq_codes_remedy,
                 )
 
         # Load ID map if available
@@ -466,7 +495,7 @@ class HNSWSearcher(BaseSearcher):
         from . import faiss  # type: ignore
 
         if prune_ratio > 0 and self.pq_codes_problem is not None:
-            raise ValueError(f"{self.pq_codes_problem}. {PRUNE_REMEDY}")
+            raise ValueError(f"{self.pq_codes_problem}. {self.pq_codes_remedy}")
         if not recompute_embeddings and self.is_pruned:
             raise RuntimeError(
                 "Recompute is required for pruned/compact HNSW index. "

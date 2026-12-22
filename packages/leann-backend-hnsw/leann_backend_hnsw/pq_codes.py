@@ -136,48 +136,11 @@ def _replace_file(path: Path, chunks: list[bytes]) -> None:
     os.replace(tmp, path)
 
 
-def _read_block(buf: bytes, pos: int, dtype) -> np.ndarray:
-    """The matrix that a block of the pivots file holds after its rows and columns."""
-    rows, cols = struct.unpack_from("<ii", buf, pos)
-    return np.frombuffer(buf, dtype=dtype, count=rows * cols, offset=pos + 8).reshape(rows, cols)
-
-
-def append_pq_codes(index_dir: Path, index_prefix: str, rows: np.ndarray) -> int:
-    """Encode passages added to an index with the codebook trained at build time; return the
-    number of codes."""
-    pivots_path, codes_path, norm_path = pq_paths(index_dir, index_prefix)
-    buf = pivots_path.read_bytes()
-    pos = struct.unpack_from("<4Q", buf, 8)
-    pivots = _read_block(buf, pos[0], np.float32)
-    centroid = _read_block(buf, pos[1], np.float32).ravel()
-    offsets = _read_block(buf, pos[2], np.uint32).ravel()
-    (max_norm2,) = struct.unpack_from("<d", norm_path.read_bytes(), 8)
-    codes, norms2 = _encode(rows, centroid, pivots, offsets)
-    # A passage whose reconstruction is longer than any of the build's gets t = 0.
-    _encode_norm(codes, norms2, max_norm2, pivots)
-    n_old = count_pq_codes(codes_path)
-    with open(codes_path, "r+b") as f:
-        f.write(struct.pack("<I", n_old + len(rows)))
-        f.seek(0, 2)
-        f.write(codes.tobytes())
-    return n_old + len(rows)
-
-
 def _codes_header(codes_path: Path) -> tuple[int, int, bool]:
     """The number of codes, their size in bytes, and whether the file holds all of them."""
     with open(codes_path, "rb") as f:
         n, n_chunks = struct.unpack("<II", f.read(8))
     return n, n_chunks, codes_path.stat().st_size == 8 + n * n_chunks
-
-
-def count_pq_codes(codes_path: Path) -> int:
-    """The number of codes in ``codes_path``, checked against the file's size."""
-    n, _, complete = _codes_header(codes_path)
-    # An append cut short leaves fewer codes than the header counts, and the fork's loader
-    # aborts the process on a short read.
-    if not complete:
-        raise RuntimeError(f"{codes_path} is incomplete; rebuild the index.")
-    return n
 
 
 def _codebook_sha256(index_dir: Path, index_prefix: str) -> str:
@@ -206,6 +169,11 @@ def check_pq_codes(
     LEANN 0.3.9 and earlier ignore the PQ files and keep the metadata's record unchanged when
     they add passages, so the record and the graph's size are what reveal codes left behind.
     """
+    if ntotal < PQ_CENTROIDS:
+        return (
+            f"this index has none: its graph was last rebuilt with {ntotal} passages, and the "
+            f"codes need at least {PQ_CENTROIDS}"
+        )
     if not record:
         return (
             "the metadata of this index does not record its PQ codes, so they cannot be checked "

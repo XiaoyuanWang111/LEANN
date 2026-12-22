@@ -13,8 +13,7 @@
 - The metadata records the codes' format, size, count and codebook hash, and the searcher uses
   the codes only while they match the graph. LEANN 0.3.9 searches such an index without them
   and adds passages without codes; after that, search works as before and a non-zero
-  `prune_ratio` is refused with the same remedy. `update_index` encodes added passages with the
-  codebook of the build and refuses another `pq_bytes`.
+  `prune_ratio` is refused with the same remedy. `update_index` refuses another `pq_bytes`.
 - The last byte of each code completes the norm of the passage's PQ reconstruction, so the codes
   rank by inner product for unnormalized embeddings such as contriever's.
 - On LEANN's DPR evaluation data (2,101,532 passages, `facebook/contriever-msmarco`, 1,000 NQ

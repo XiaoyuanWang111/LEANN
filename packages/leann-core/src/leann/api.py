@@ -1199,8 +1199,9 @@ class LeannBuilder:
         but never return, and a new passage is kept beside the graph and scored exactly at search
         time (the paper's soft deletion and delayed insertion). When removed and new passages
         together pass a share of the graph's nodes, the update rebuilds the graph from the passage
-        store. That share is this builder's ``rebuild_share``, which the index then keeps for later
-        updates; else the one the index keeps; else 0.05, or ``LEANN_HNSW_REBUILD_SHARE`` if set.
+        store, with new PQ codes for an index that has ``pq_bytes``. That share is this builder's
+        ``rebuild_share``, which the index then keeps for later updates; else the one the index
+        keeps; else 0.05, or ``LEANN_HNSW_REBUILD_SHARE`` if set.
 
         A new passage whose ID is already in the index, or repeated among the new passages, raises
         ``ValueError``. IVF applies the requested removals even then; HNSW leaves the index as it
@@ -1502,7 +1503,7 @@ class LeannBuilder:
         is complete when a crash leaves the swap unfinished; the graph files and the side
         state then are not, and every vector is embedded again from text.
         """
-        from leann_backend_hnsw.hnsw_backend import stage_graph, swap_in_graph
+        from leann_backend_hnsw.hnsw_backend import stage_graph
 
         passages_file = path.with_name(f"{path.name}.passages.jsonl")
         repaired = self._offsets_of(passages_file, offset_map)
@@ -1514,14 +1515,20 @@ class LeannBuilder:
         vectors = self._embed_for_update(
             self._passage_texts(passages_file, offset_map, ids), meta, distance_metric
         )
-        build_kwargs = _hnsw_build_kwargs(meta, is_pruned)
-        meta.pop("side_state", None)
+        staging_dir = stage_graph(path, vectors, ids, **_hnsw_build_kwargs(meta, is_pruned))
         meta["total_passages"] = len(offset_map)
-        swap_in_graph(
-            path,
-            stage_graph(path, vectors, ids, **build_kwargs),
-            lambda: self._write_meta(path, meta),
-        )
+        self._swap_in_hnsw_graph(path, staging_dir, meta)
+
+    def _swap_in_hnsw_graph(self, path: Path, staging_dir: Path, meta: dict[str, Any]) -> None:
+        """Swap in a staged graph with metadata that records its PQ codes and no side state."""
+        from leann_backend_hnsw.hnsw_backend import swap_in_graph
+        from leann_backend_hnsw.pq_codes import pq_paths, pq_record
+
+        meta.pop("side_state", None)
+        meta.pop("pq_codes", None)
+        if pq_paths(staging_dir, path.stem)[0].exists():
+            meta["pq_codes"] = pq_record(staging_dir, path.stem)
+        swap_in_graph(path, staging_dir, lambda: self._write_meta(path, meta))
 
     def _update_hnsw_index(
         self,
@@ -1554,7 +1561,6 @@ class LeannBuilder:
             rebuild_marker_path,
             stage_graph,
             stage_side_state,
-            swap_in_graph,
         )
 
         requested_share = self.backend_kwargs.get("rebuild_share")
@@ -1649,8 +1655,7 @@ class LeannBuilder:
                 passages_file, offset_file, offset_map, marker=rebuild_marker_path(path)
             )
         if staging_dir is not None:
-            meta.pop("side_state", None)
-            swap_in_graph(path, staging_dir, lambda: self._write_meta(path, meta))
+            self._swap_in_hnsw_graph(path, staging_dir, meta)
         logger.info(
             "Updated HNSW index '%s': %d passages, %s.",
             path,
