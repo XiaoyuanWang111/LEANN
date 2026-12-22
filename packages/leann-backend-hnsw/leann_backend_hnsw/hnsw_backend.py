@@ -479,8 +479,6 @@ class HNSWSearcher(BaseSearcher):
         """Score every given passage, unless a graph search would visit fewer passages."""
         if len(passage_ids) > VISITS_PER_COMPLEXITY * complexity:
             return None
-        if self.is_pruned and zmq_port is None:
-            return None  # search() explains that this index needs recompute
 
         from . import faiss  # type: ignore
 

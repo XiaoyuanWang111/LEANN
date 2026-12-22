@@ -35,7 +35,7 @@ def _make_vectors():
 
 
 VECTORS = _make_vectors()
-QUERY = np.array([1, 0, 0, 0], dtype=np.float32)
+QUERY = np.array([1.5, 0, 0, 0], dtype=np.float32)  # not normalized
 # "pick" numbers the 1,000 passages of the far files in random order; the near ones come after.
 PICK = np.concatenate([np.arange(1000, N), np.random.default_rng(1).permutation(1000)])
 METADATA = [{"file": i // PER_FILE, "pick": int(PICK[i])} for i in range(N)]
@@ -64,6 +64,7 @@ def _exact(metric, filters, top_k):
     else:
         if metric == "cosine":
             vectors = vectors / np.linalg.norm(vectors, axis=1, keepdims=True)
+            query = query / np.linalg.norm(query)
         scores = vectors @ query
     order = np.argsort(scores if metric == "l2" else -scores)
     return [(IDS[i], float(scores[i])) for i in order[_matches(filters)[order]][:top_k]]
@@ -266,7 +267,11 @@ def test_stored_vectors_are_searched_before_every_passage_is_read(stored, checke
     _same(stored.search("q", top_k=5, metadata_filters=NEAR), _exact("cosine", NEAR, 5))
     assert checked == [64]
 
-    _same(stored.search("q", top_k=5, metadata_filters=FIFTY), _exact("cosine", FIFTY, 5))
+    # Three of these four are among the 64 nearest, which is not enough for a top_k of 4.
+    ranking = _exact("cosine", {"file": {">=": 0}}, N)
+    some = [ranking[i] for i in (0, 1, 2, N - 1)]
+    filters = {"id": {"in": [passage_id for passage_id, _ in some]}}
+    _same(stored.search("q", top_k=4, metadata_filters=filters), some)
     assert checked == [64, 64, None]
 
 
@@ -323,16 +328,16 @@ def test_a_filter_on_the_score_applies_to_the_ranked_passages(stored, others):
 
 
 def test_another_filter_on_the_same_searcher_is_evaluated_again(stored):
-    filters = {"file": {"==": 17}}
+    filters = {"file": {"==": 12}}  # a filter that no other test leaves behind
     first = stored.search("q", metadata_filters=filters)
     known = stored.passage_manager.matching_ids(filters)
-    assert stored.passage_manager.matching_ids({"file": {"==": 17}}) is known
+    assert stored.passage_manager.matching_ids({"file": {"==": 12}}) is known
 
-    filters["file"]["=="] = 18
+    filters["file"]["=="] = 13
     _same(stored.search("q", metadata_filters=filters), _exact("cosine", filters, 5))
     assert stored.passage_manager.matching_ids({"file": {"==": 1}}) != set()
     assert stored.passage_manager.matching_ids({"file": {"==": True}}) != known
-    filters["file"]["=="] = 17
+    filters["file"]["=="] = 12
     assert stored.search("q", metadata_filters=filters) == first
 
 
