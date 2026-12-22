@@ -485,12 +485,23 @@ class HNSWSearcher(BaseSearcher):
         from . import faiss  # type: ignore
 
         ids = self._id_map or [str(label) for label in range(self._index.ntotal)]
-        labels = [label for label, passage_id in enumerate(ids) if passage_id in passage_ids]
+        # An update may have added a passage under the ID of a removed one.
+        dead = set(self._side.dead_labels.tolist())
+        labels = [
+            label
+            for label, passage_id in enumerate(ids)
+            if passage_id in passage_ids and label not in dead
+        ]
         query = query.astype(np.float32)
         if self.distance_metric == "cosine":
             query = normalize_l2(query)
 
         # Lower is better here for every metric, as inside the graph search.
+        def distances_to(vectors: np.ndarray) -> np.ndarray:
+            if self.distance_metric == "l2":
+                return np.square(vectors - query).sum(axis=1)
+            return -(vectors @ query[0])
+
         if self.is_pruned:
             distances = np.empty(len(labels), dtype=np.float32)
             for start in range(0, len(labels), DISTANCE_BATCH):
@@ -504,22 +515,24 @@ class HNSWSearcher(BaseSearcher):
             self._index.reconstruct_batch(
                 len(labels), faiss.swig_ptr(keys), faiss.swig_ptr(vectors)
             )
-            if self.distance_metric == "l2":
-                distances = np.square(vectors - query).sum(axis=1)
-            else:
-                distances = -(vectors @ query[0])
+            distances = distances_to(vectors)
+
+        # Passages added since the graph was built have no label, but a vector in the side file.
+        added = np.array([i in passage_ids for i in self._side.buffer_ids.tolist()], dtype=bool)
+        names = [ids[label] for label in labels] + self._side.buffer_ids[added].tolist()
+        distances = np.concatenate([distances, distances_to(self._side.buffer_vectors[added])])
 
         # The server answers 1e9 for a passage that it could not embed.
         usable = np.flatnonzero(np.isfinite(distances) & (distances != 1e9))
-        if len(usable) < len(labels):
-            message = f"{len(labels) - len(usable)} of {len(labels)} passages have no embedding"
+        if len(usable) < len(names):
+            message = f"{len(names) - len(usable)} of {len(names)} passages have no embedding"
             if not len(usable):
                 raise RuntimeError(f"Search failed: {message}. See the embedding server's log.")
             logger.warning(f"Left out of the results: {message}")
 
         best = usable[np.argsort(distances[usable], kind="stable")][:top_k]
         scores = distances[best] if self.distance_metric == "l2" else -distances[best]
-        return {"labels": [[ids[labels[i]] for i in best]], "distances": scores[None]}
+        return {"labels": [[names[i] for i in best]], "distances": scores[None]}
 
     def search(
         self,

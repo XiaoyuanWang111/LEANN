@@ -1334,3 +1334,20 @@ def test_remove_deletes_what_updates_leave_beside_an_app_index(tmp_path, embedde
     assert LeannCLI()._delete_index_directory(tmp_path, "docs", is_app=True, app_file_base="docs")
     # docs.index and docs.ids.txt are named by the stem; #525 removes them too.
     assert sorted(p.name for p in tmp_path.iterdir()) == ["notes.txt"]
+
+
+@pytest.mark.parametrize("metric", ["mips", "cosine", "l2"])
+@pytest.mark.parametrize("form", FORMS)
+def test_a_filtered_search_sees_removed_and_added_passages(tmp_path, embedded, form, metric):
+    index = tmp_path / "docs.leann"
+    passages = _corpus(40, seed=1)
+    _build(index, passages, form, metric)
+    # "p0" and "p1" go, "p2" gets a new text under its ID, and two passages are new.
+    added = {**_corpus(2, seed=2, prefix="new"), "p2": _corpus(1, seed=3)["p0"]}
+    _update(index, form, metric, add=added, remove=["p0", "p1", "p2"])
+    assert _side_counts(index) == (3, 3)
+
+    wanted = ["p0", "p1", "p2", "p3", "p4", "new0", "new1"]
+    live = {i: t for i, t in {**passages, **added}.items() if i in wanted[2:]}
+    results = _search(index, recompute=form != "stored", metadata_filters={"id": {"in": wanted}})
+    _assert_exact(results, live, metric)
