@@ -1,0 +1,72 @@
+# Fork only: do the update_index() tests still abort on macOS and Windows? Uses the released wheels' native code
+# with this branch's Python files, so nothing is built.
+name: Update tests on macOS and Windows
+on:
+  push:
+    branches: [ci-update-tests]
+permissions:
+  contents: read
+jobs:
+  update-tests:
+    name: ${{ matrix.os }} Python ${{ matrix.python }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: macos-15, python: '3.12'}
+          - {os: macos-15-intel, python: '3.12'}
+          - {os: macos-26, python: '3.13'}
+          - {os: windows-2022, python: '3.11'}
+          - {os: windows-2022, python: '3.13'}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      CI: "true"
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      PYTHONUTF8: "1"
+      UV_HTTP_RETRIES: "8"
+      UV_NO_PROGRESS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ matrix.python }}
+          enable-cache: false
+      - name: Install the released wheels with this branch's Python files
+        run: |
+          uv venv --python ${{ matrix.python }}
+          source .venv/bin/activate || source .venv/Scripts/activate
+          uv pip install leann-core==0.3.9 leann-backend-hnsw==0.3.9 leann-backend-ivf pytest pytest-timeout
+          python - <<'PY'
+          import importlib.util, pathlib, shutil
+          for name, src in (("leann_backend_hnsw", "packages/leann-backend-hnsw/leann_backend_hnsw"),
+                            ("leann", "packages/leann-core/src/leann")):
+              dst = pathlib.Path(importlib.util.find_spec(name).origin).parent
+              for f in pathlib.Path(src).rglob("*.py"):
+                  if name == "leann_backend_hnsw" and f.name == "__init__.py":
+                      continue  # on Windows the wheel's own file finds its DLLs
+                  target = dst / f.relative_to(src)
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copy(f, target)
+              print(name, dst)
+          PY
+      - name: Run the six unskipped tests 20 times
+        run: |
+          source .venv/bin/activate || source .venv/Scripts/activate
+          bad=0
+          for i in $(seq 20); do
+            python -X faulthandler -m pytest -q -p no:cacheprovider -o addopts="" --timeout=170 --tb=short \
+              tests/test_hnsw_embedding_server_cache.py tests/test_hnsw_update_keeps_stored_embeddings.py \
+              tests/test_update_index_auto_passage_ids.py tests/test_update_index_bm25.py \
+              tests/test_update_index_recompute_server.py \
+              -k "an_update_through_the_cache or append_with_default_builder or non_compact_hnsw_index_appends or append_after_a_skipped_empty or appended_to_an_hnsw_index or loads_its_model_before" \
+              > run.log 2>&1 && code=0 || code=$?
+            echo "run $i exit $code: $(tail -n 1 run.log)"
+            if [ $code -ne 0 ]; then bad=$((bad + 1)); tail -n 60 run.log; fi
+          done
+          echo "$bad of 20 runs failed"
+          test $bad -eq 0
