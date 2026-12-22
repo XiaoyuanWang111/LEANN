@@ -664,6 +664,8 @@ class LeannBuilder:
                     stacklevel=2,
                 )
                 backend_kwargs["is_compact"] = False
+        elif backend_kwargs.get("pq_bytes"):
+            raise ValueError(f"pq_bytes applies to the hnsw backend only, not {backend_name}.")
 
         backend_factory: Optional[LeannBackendFactoryInterface] = BACKEND_REGISTRY.get(backend_name)
         if backend_factory is None:
@@ -906,6 +908,10 @@ class LeannBuilder:
             is_recompute = self.backend_kwargs.get("is_recompute", True)
             meta_data["is_compact"] = is_compact
             meta_data["is_pruned"] = bool(is_recompute)
+            if self.backend_kwargs.get("pq_bytes"):
+                from leann_backend_hnsw.pq_codes import pq_record
+
+                meta_data["pq_codes"] = pq_record(index_dir, Path(index_path).stem)
 
         if self.prebuild_bm25:
             self._build_bm25_fts5(index_dir, index_name)
@@ -1059,6 +1065,10 @@ class LeannBuilder:
             is_recompute = self.backend_kwargs.get("is_recompute", True)
             meta_data["is_compact"] = is_compact
             meta_data["is_pruned"] = bool(is_recompute)
+            if self.backend_kwargs.get("pq_bytes"):
+                from leann_backend_hnsw.pq_codes import pq_record
+
+                meta_data["pq_codes"] = pq_record(index_dir, Path(index_path).stem)
 
         with open(leann_meta_path, "w", encoding="utf-8") as f:
             json.dump(meta_data, f, indent=2)
@@ -1270,6 +1280,18 @@ class LeannBuilder:
             return
 
         meta_backend_kwargs = meta.get("backend_kwargs", {})
+        if backend_name == "hnsw":
+            stored_pq_bytes = meta_backend_kwargs.get("pq_bytes")
+            requested_pq_bytes = self.backend_kwargs.get("pq_bytes")
+            if requested_pq_bytes and requested_pq_bytes != stored_pq_bytes:
+                stored = f"{stored_pq_bytes}-byte PQ codes" if stored_pq_bytes else "no PQ codes"
+                raise ValueError(
+                    f"This index has {stored}, so it cannot be updated with "
+                    f"pq_bytes={requested_pq_bytes}. Update it without pq_bytes, or rebuild it "
+                    f"with --pq-bytes {requested_pq_bytes} (`leann build <name> --docs <folders> "
+                    f"--pq-bytes {requested_pq_bytes} --force`)."
+                )
+
         distance_metric = meta_backend_kwargs.get(
             "distance_metric", self.backend_kwargs.get("distance_metric", "mips")
         ).lower()
