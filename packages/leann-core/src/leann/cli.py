@@ -2879,7 +2879,16 @@ Examples:
                 is_compact = meta.get(
                     "is_compact", meta.get("backend_kwargs", {}).get("is_compact", True)
                 )
-                update_config = {**build_config, "compact": args.compact or is_compact}
+                # It also leaves the index pruned or not, as it was, and --recompute is the default,
+                # so unless this command says --no-recompute, a rebuild replays the index's own value.
+                is_recompute = args.recompute and meta.get(
+                    "is_pruned", meta.get("backend_kwargs", {}).get("is_recompute", True)
+                )
+                update_config = {
+                    **build_config,
+                    "compact": args.compact or is_compact,
+                    "recompute": bool(is_recompute),
+                }
 
                 # Remove-only fast path: no load/chunk, just remove IDs from index
                 if can_update and removed_paths and not new_paths and not modified_paths:
@@ -3162,9 +3171,10 @@ Examples:
             build_args_list.append(true_flag if bool(value) else false_flag)
 
         def config_or_backend(config_key: str, backend_key: str) -> Any:
-            if config_key in build_config:
-                return build_config[config_key]
-            return bkw.get(backend_key)
+            # An update records None for an option that its command did not give, but the index
+            # keeps the graph built with that option, and the metadata still has the value.
+            value = build_config.get(config_key)
+            return bkw.get(backend_key) if value is None else value
 
         add_option("--graph-degree", config_or_backend("graph_degree", "graph_degree"))
         add_option("--complexity", config_or_backend("complexity", "complexity"))
