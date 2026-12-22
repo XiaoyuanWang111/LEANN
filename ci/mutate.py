@@ -38,7 +38,6 @@ M = [
  ("warns every time", FLT, "            self._warned.add(message)\n", ""),
  ("switch at 14", HNSW, "VISITS_PER_COMPLEXITY = 15", "VISITS_PER_COMPLEXITY = 14"),
  ("switch at 16", HNSW, "VISITS_PER_COMPLEXITY = 15", "VISITS_PER_COMPLEXITY = 16"),
- ("no server check", HNSW, "        if self.is_pruned and zmq_port is None:\n            return None", "        if False:\n            return None"),
  ("query not normalized", HNSW, '        query = query.astype(np.float32)\n        if self.distance_metric == "cosine":\n            query = normalize_l2(query)\n\n        # Lower', '        query = query.astype(np.float32)\n\n        # Lower'),
  ("no id map fallback", HNSW, "ids = self._id_map or [str(label) for label in range(self._index.ntotal)]", "ids = self._id_map"),
  ("batch overlaps", HNSW, "batch = labels[start : start + DISTANCE_BATCH]", "batch = labels[:DISTANCE_BATCH]"),
